@@ -20,6 +20,8 @@ export interface LibraryItem {
   version: number | null;
   versions: number;
   thumbnail_file_id?: string | null;
+  project_format?: string | null;
+  cad_source_file_id?: string | null;
   origin?: string;
 }
 
@@ -50,8 +52,8 @@ export interface LibraryPrintSetup {
 }
 
 export interface LibraryFileDeclaration {
-  role: 'project' | 'gcode' | 'thumbnail';
-  format: '3mf' | 'stl' | 'step' | 'obj' | 'gcode' | 'png' | 'jpeg' | 'webp';
+  role: 'project' | 'gcode' | 'thumbnail' | 'cad-source';
+  format: '3mf' | 'stl' | 'step' | 'obj' | 'gcode' | 'png' | 'jpeg' | 'webp' | 'm3dd';
   encoding: 'identity' | 'gzip';
   name?: string;
   setup?: LibraryPrintSetup;
@@ -85,12 +87,13 @@ export interface LibraryTransfer {
   expires_at?: string;
 }
 
-export interface LibraryUpload {
-  kind: 'model';
-  format: 'stl' | '3mf' | 'obj' | 'glb';
+export type LibraryUpload = {
   name: string;
   bytes: Uint8Array<ArrayBuffer>;
-}
+} & (
+  | { kind: 'model'; format: 'stl' | '3mf' | 'obj' | 'glb' | 'step' | 'm3dd' }
+  | { kind: 'plate'; format: '3mf' | 'gcode' }
+);
 
 export interface LibraryProject {
   item?: string;

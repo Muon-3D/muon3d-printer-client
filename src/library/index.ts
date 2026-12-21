@@ -44,11 +44,13 @@ export function createLibraryClient(options: LibraryTransportOptions) {
       transport.enter(signal).request<unknown>('PUT', '/v1/library/consent', { promise_version: version }),
     preferences: (signal?: AbortSignal) =>
       transport.enter(signal).request<LibraryPreferences>('GET', '/v1/library/preferences'),
-    list: ({ since = 0, limit = 200, signal }: { since?: number; limit?: number; signal?: AbortSignal } = {}) => {
-      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+    list: ({ since = 0, after, limit = 200, signal }: { since?: number; after?: number; limit?: number; signal?: AbortSignal } = {}) => {
+      if (!Number.isSafeInteger(since) || since < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000 ||
+          (after !== undefined && (!Number.isSafeInteger(after) || after < 0))) {
         throw new LibraryError('bad_cursor', 'The Library page size or cursor is invalid.');
       }
-      return transport.enter(signal).request<LibraryPage>('GET', `/v1/items?since=${since}&limit=${limit}`);
+      const resetCursor = after === undefined ? '' : `&after=${after}`;
+      return transport.enter(signal).request<LibraryPage>('GET', `/v1/items?since=${since}&limit=${limit}${resetCursor}`);
     },
     item: (id: string, signal?: AbortSignal) => transport.enter(signal).request<LibraryItem>('GET', itemPath(id)),
     async versions(id: string, signal?: AbortSignal): Promise<LibraryVersion[]> {
