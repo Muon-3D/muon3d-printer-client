@@ -22,7 +22,7 @@ export interface LibrarySessionOptions {
   /** Current owner ID or null. Call clear() on every local sign-in/out transition, including same-account sign-in. */
   account(): string | null;
   /** Uses the application's existing PKCE session and refresh policy. */
-  issue(): Promise<AssertionAnswer>;
+  issue(rejected?: string): Promise<AssertionAnswer>;
   now?(): number;
 }
 
@@ -74,7 +74,7 @@ export function createLibrarySession(options: LibrarySessionOptions): LibrarySes
         if (kept?.assertion === rejected) kept = undefined;
         if (kept && kept.expires_at * 1000 > now() + 30_000) return kept.assertion;
         if (!pending) {
-          const request = options.issue().then(answer => {
+          const request = options.issue(rejected).then(answer => {
             check();
             if (!answer?.assertion || typeof answer.assertion !== 'string' ||
                 !Number.isFinite(answer.expires_at) || answer.expires_at * 1000 <= now()) {
