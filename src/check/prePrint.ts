@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+import { printExtents, type Extents, type PrintExtents } from './extents.ts';
 
-export type BedBounds = readonly [minX: number, minY: number, maxX: number, maxY: number];
+export type { Extents, PrintExtents };
 
 export interface PrePrintRequirements {
   material: string | null;
   nozzleMm: number | null;
-  bed: BedBounds | null;
+  /** Read from the moves (extents.ts), never from the profile's declared bed. */
+  extents: PrintExtents;
   grams: number | null;
 }
 
@@ -16,7 +18,8 @@ export interface PrePrintFacts {
   loaded: boolean | null;
   material: string | null;
   nozzleMm: number | null;
-  bed: BedBounds | null;
+  /** How far the nozzle can go, in the file's coordinates; null when the printer does not say. */
+  reach: Extents | null;
   grams: number | null;
   spoolId: number | null;
 }
@@ -29,7 +32,11 @@ export interface PrePrintCheck {
   fix: string;
 }
 
-const RANGE_TOLERANCE_MM = 0.05;
+/**
+ * Half the last decimal of a slicer's XY words. A file that writes 174.101 for a printer that reaches 174.1 is
+ * refused (the firmware would stop there too); only the rounding of sums of relative moves and arcs is forgiven.
+ */
+const TOLERANCE_MM = 0.0005;
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const positive = (value: unknown): number | null => {
@@ -37,29 +44,19 @@ const positive = (value: unknown): number | null => {
   return Number.isFinite(num) && num > 0 ? num : null;
 };
 
-function bounds(x0: unknown, y0: unknown, x1: unknown, y1: unknown): BedBounds | null {
+function bounds(x0: unknown, y0: unknown, x1: unknown, y1: unknown): Extents | null {
   if (typeof x0 !== 'number' || typeof y0 !== 'number' || typeof x1 !== 'number' || typeof y1 !== 'number') return null;
   if (![x0, y0, x1, y1].every(Number.isFinite) || x0 >= x1 || y0 >= y1) return null;
   return [x0, y0, x1, y1];
 }
 
-function area(value: string | undefined): BedBounds | null {
-  if (!value) return null;
-  const points = value.split(',').map(point => /^\s*(-?\d+(?:\.\d+)?)x(-?\d+(?:\.\d+)?)\s*$/.exec(point));
-  const valid = (point: RegExpExecArray | null): point is RegExpExecArray => point !== null;
-  if (points.length < 3 || points.length > 64 || !points.every(valid)) return null;
-  const x = points.map(point => Number(point[1]));
-  const y = points.map(point => Number(point[2]));
-  return bounds(Math.min(...x), Math.min(...y), Math.max(...x), Math.max(...y));
-}
-
 /** Read requirements from the same bytes that will be uploaded. A multi-tool nozzle/material list is unsupported. */
-export function prePrintRequirements(bytes: Uint8Array): PrePrintRequirements {
+export async function prePrintRequirements(bytes: Uint8Array): Promise<PrePrintRequirements> {
   const decoder = new TextDecoder();
   const head = decoder.decode(bytes.subarray(0, 64 * 1024));
   const tail = decoder.decode(bytes.subarray(Math.max(0, bytes.length - 512 * 1024)));
   const entries = new Map(
-    [...tail.matchAll(/^;\s*(filament_type|nozzle_diameter|printable_area)\s*=\s*([^\r\n]+)$/gm)]
+    [...tail.matchAll(/^;\s*(filament_type|nozzle_diameter)\s*=\s*([^\r\n]+)$/gm)]
       .map(match => [match[1], match[2].trim()]),
   );
   const material = entries.get('filament_type')?.replace(/^"(.*)"$/, '$1').trim();
@@ -68,7 +65,7 @@ export function prePrintRequirements(bytes: Uint8Array): PrePrintRequirements {
   return {
     material: material && material.length <= 64 && !/[,;]/.test(material) ? material : null,
     nozzleMm: positive(entries.get('nozzle_diameter')),
-    bed: area(entries.get('printable_area')),
+    extents: await printExtents(bytes),
     grams,
   };
 }
@@ -83,6 +80,10 @@ export function prePrintFacts(statusValue: unknown, spoolValue: unknown, online:
   const sensor = record(status['filament_switch_sensor filament_sensor_toolhead']);
   const min = Array.isArray(toolhead.axis_minimum) ? toolhead.axis_minimum : [];
   const max = Array.isArray(toolhead.axis_maximum) ? toolhead.axis_maximum : [];
+  // A G-code offset the printer holds moves every number in the file by as much.
+  const origin = record(status.gcode_move).homing_origin;
+  const shift = (axis: number) => Array.isArray(origin) && typeof origin[axis] === 'number' ? origin[axis] as number : 0;
+  const less = (value: unknown, axis: number) => typeof value === 'number' ? value - shift(axis) : value;
   const spool = record(spoolValue);
   const material = record(spool.filament).material;
   const remaining = spool.remaining_weight;
@@ -93,13 +94,46 @@ export function prePrintFacts(statusValue: unknown, spoolValue: unknown, online:
     loaded: typeof sensor.filament_detected === 'boolean' ? sensor.filament_detected : null,
     material: typeof material === 'string' && material.trim() ? material.trim() : null,
     nozzleMm: positive(extruder.nozzle_diameter),
-    bed: bounds(min[0], min[1], max[0], max[1]),
+    reach: bounds(less(min[0], 0), less(min[1], 1), less(max[0], 0), less(max[1], 1)),
     grams: typeof remaining === 'number' && remaining >= 0 && Number.isFinite(remaining) ? remaining : null,
     spoolId: positive(spool.id),
   };
 }
 
-const textBed = (bed: BedBounds) => `X ${bed[0]}–${bed[2]}, Y ${bed[1]}–${bed[3]} mm`;
+const tidy = (mm: number) => Math.round(mm * 1000) / 1000;
+const textBox = (box: Extents) => `X ${tidy(box[0])} to ${tidy(box[2])}, Y ${tidy(box[1])} to ${tidy(box[3])} mm`;
+
+/** How far `box` passes `reach` on each side (left, right, front, back), and which of its four values does. */
+function overhangs(box: Extents, reach: Extents) {
+  return ([
+    { over: reach[0] - box[0], at: 0, side: 'left', wide: 'wide' }, { over: box[2] - reach[2], at: 2, side: 'right', wide: 'wide' },
+    { over: reach[1] - box[1], at: 1, side: 'front', wide: 'long' }, { over: box[3] - reach[3], at: 3, side: 'back', wide: 'long' },
+  ] as const).filter(({ over }) => over > TOLERANCE_MM);
+}
+
+/** Rounded up, so a message never says 0 mm. */
+const distance = (mm: number) => Math.ceil((mm - 1e-6) * 10) / 10;
+
+function fitCheck({ bounds: print, travel, unread }: PrintExtents, reach: Extents | null): Omit<PrePrintCheck, 'id' | 'label'> {
+  const reached = reach ? `The printer reaches ${textBox(reach)}.` : 'This printer does not report how far it can reach.';
+  const over = print && reach
+    ? overhangs(print, reach).map(({ over, side, wide }) => `${distance(over)} mm too ${wide} at the ${side}`) : [];
+  if (print && over.length) {
+    const listed = over.length > 1 ? `${over.slice(0, -1).join(', ')} and ${over[over.length - 1]}` : over[0];
+    return {
+      state: 'block', evidence: `The print is ${listed} for this printer. The print covers ${textBox(print)}. ${reached}`,
+      fix: 'Move or shrink the print and slice again, or choose a printer that reaches further.',
+    };
+  }
+  // A travel puts nothing on the bed, so it warns: the printer stops the print at a move it cannot make.
+  const outside = travel && reach ? overhangs(travel.bounds, reach).map(({ over, at, side }) =>
+    `Line ${travel.lines[at]} moves the head ${distance(over)} mm past the ${side} of the reach; the printer would stop the print there.`) : [];
+  const covered = unread ? `Could not work out how far this print reaches: ${unread}.` : `The print covers ${textBox(print!)}.`;
+  const evidence = [...outside, covered, reached].join(' ');
+  return !unread && reach && !outside.length ? { state: 'pass', evidence, fix: '' }
+    : { state: 'confirm', evidence, fix: 'Check that the print fits this printer, then confirm.' };
+}
+
 const materialName = (name: string) => name.trim().toUpperCase();
 
 export function evaluatePrePrint(requirements: PrePrintRequirements, facts: PrePrintFacts): PrePrintCheck[] {
@@ -133,14 +167,8 @@ export function evaluatePrePrint(requirements: PrePrintRequirements, facts: PreP
     `Job: ${requirements.nozzleMm ?? 'unknown'} mm. Printer: ${facts.nozzleMm ?? 'unknown'} mm.`,
     nozzleMatches ? '' : 'Check the installed nozzle and printer configuration, then re-slice for that nozzle.');
 
-  const needed = requirements.bed;
-  const bed = facts.bed;
-  const fits = needed !== null && bed !== null &&
-    needed[0] >= bed[0] - RANGE_TOLERANCE_MM && needed[1] >= bed[1] - RANGE_TOLERANCE_MM &&
-    needed[2] <= bed[2] + RANGE_TOLERANCE_MM && needed[3] <= bed[3] + RANGE_TOLERANCE_MM;
-  add('bed', 'Bed dimensions', fits ? 'pass' : 'block',
-    `Job profile: ${needed ? textBed(needed) : 'unknown'}. Printer: ${bed ? textBed(bed) : 'unknown'}.`,
-    fits ? '' : 'Select the correct bed and re-slice, or choose a compatible printer.');
+  const fit = fitCheck(requirements.extents, facts.reach);
+  add('bed', 'Fits the printer', fit.state, fit.evidence, fit.fix);
 
   const amount = `Job: ${requirements.grams ?? 'unknown'} g. Recorded remaining: ${facts.grams ?? 'unknown'} g.`;
   if (requirements.grams === null || facts.grams === null) {
