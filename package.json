@@ -20,7 +20,8 @@
     "./brands/creality": "./src/brands/creality.ts",
     "./brands/elegoo": "./src/brands/elegoo.ts",
     "./secrets": "./src/secrets/index.ts",
-    "./camera": "./src/camera/index.ts"
+    "./camera": "./src/camera/index.ts",
+    "./library": "./src/library/index.ts"
   },
   "files": [
     "src",
